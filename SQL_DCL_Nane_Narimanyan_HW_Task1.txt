@@ -1,0 +1,163 @@
+TASK 1 - Existing security precautions in dvdrental
+
+Database: dvdrental
+PostgreSQL version: 14
+Audit user: postgres
+Date: November 30, 2026
+Scope: server roles, database settings and objects in the public schema, before Tasks 2 and 3.
+
+1. Existing roles and permissions
+
+SELECT rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolconnlimit
+FROM pg_roles ORDER BY rolname;
+
+Output: 13 rows.
+
+Role | LOGIN | SUPERUSER | CREATEDB | CREATEROLE | REPLICATION | BYPASSRLS | Connection limit
+pg_database_owner | false | false | false | false | false | false | -1
+pg_execute_server_program | false | false | false | false | false | false | -1
+pg_monitor | false | false | false | false | false | false | -1
+pg_read_all_data | false | false | false | false | false | false | -1
+pg_read_all_settings | false | false | false | false | false | false | -1
+pg_read_all_stats | false | false | false | false | false | false | -1
+pg_read_server_files | false | false | false | false | false | false | -1
+pg_signal_backend | false | false | false | false | false | false | -1
+pg_stat_scan_tables | false | false | false | false | false | false | -1
+pg_write_all_data | false | false | false | false | false | false | -1
+pg_write_server_files | false | false | false | false | false | false | -1
+phase4 | false | false | false | false | false | false | -1
+postgres | true | true | true | true | true | true | -1
+
+SELECT r.rolname AS role_name, m.rolname AS member_name, a.admin_option
+FROM pg_auth_members AS a
+INNER JOIN pg_roles AS r ON r.oid = a.roleid
+INNER JOIN pg_roles AS m ON m.oid = a.member
+ORDER BY role_name, member_name;
+
+Output: 3 rows.
+role_name | member_name | admin_option
+pg_read_all_settings | pg_monitor | false
+pg_read_all_stats | pg_monitor | false
+pg_stat_scan_tables | pg_monitor | false
+
+There are 11 predefined roles, one custom NOLOGIN role (phase4) and one login superuser (postgres). The pg_monitor role is a member of three predefined monitoring roles. Only postgres has LOGIN, CREATEDB, CREATEROLE, REPLICATION and BYPASSRLS enabled. All roles have a connection limit of -1. NOLOGIN does not mean that a role has no permissions; it can be used to group privileges.
+
+Using postgres for everyday operations is risky because superusers bypass ordinary permission checks and RLS. I would create separate non-superuser roles with only the permissions needed for their responsibilities.
+
+2. Table-level privileges
+
+SELECT n.nspname AS schema_name, c.relname AS table_name,
+       pg_get_userbyid(c.relowner) AS owner,
+       CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END AS grantee,
+       a.privilege_type, a.is_grantable
+FROM pg_class AS c
+INNER JOIN pg_namespace AS n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) AS a
+WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+ORDER BY table_name, grantee, privilege_type;
+
+Output: 154 privilege records. Visible extract:
+schema_name | table_name | owner | grantee | privilege_type | is_grantable
+public | actor | postgres | postgres | DELETE | false
+public | actor | postgres | postgres | INSERT | false
+public | actor | postgres | postgres | REFERENCES | false
+public | actor | postgres | postgres | SELECT | false
+public | actor | postgres | postgres | TRIGGER | false
+public | actor | postgres | postgres | TRUNCATE | false
+
+The extract shows privileges held by postgres on actor. The owner has inherent authority to grant privileges even if the displayed ACL entries have is_grantable = false. The query lists ACL entries, not all effective permissions obtained through role membership or superuser status. The remaining records were not captured in the screenshot, so I do not assume that every table has identical privileges.
+
+SELECT nspname, nspacl FROM pg_namespace WHERE nspname = 'public';
+
+Output: 1 row. The visible ACL shows postgres=UC/postgres and =UC/postgres... (the last grantor text is truncated in the screenshot).
+
+U means USAGE and C means CREATE. An empty grantee represents PUBLIC. PUBLIC has USAGE and CREATE on the public schema. USAGE alone does not grant access to table data. CREATE allows roles with database access to create objects in the schema, which can introduce unsafe objects and name conflicts.
+
+Suggested improvement:
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+
+3. Row-level security
+
+SELECT c.relname, c.relrowsecurity AS rls_enabled, c.relforcerowsecurity AS rls_forced
+FROM pg_class AS c
+INNER JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+ORDER BY c.relname;
+
+Output: 15 rows. The visible rows for actor, address, category, city, country and customer show false for both rls_enabled and rls_forced.
+
+SELECT COUNT(*) AS total_tables,
+       COUNT(*) FILTER (WHERE c.relrowsecurity) AS rls_enabled,
+       COUNT(*) FILTER (WHERE NOT c.relrowsecurity) AS rls_disabled
+FROM pg_class AS c
+INNER JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p');
+
+Output:
+total_tables | rls_enabled | rls_disabled
+15 | 0 | 15
+
+SELECT * FROM pg_policies WHERE schemaname = 'public' ORDER BY tablename, policyname;
+
+Output: 0 rows.
+
+All 15 tables in the public schema have RLS disabled and no RLS policies exist in this schema. If customers receive unrestricted SELECT on rental or payment, they could read other customers' records. I would enable RLS on these tables and create policies restricting access by customer_id.
+
+4. Database settings and authentication
+
+SELECT datname, pg_get_userbyid(datdba) AS owner, datallowconn, datconnlimit, datacl
+FROM pg_database WHERE datname = current_database();
+
+Output:
+datname | owner | datallowconn | datconnlimit | datacl
+dvdrental | postgres | true | -1 | NULL
+
+The database allows connections and has no database-specific connection limit. A NULL datacl means default database privileges apply, including CONNECT and TEMPORARY for PUBLIC. Authentication rules still apply to connections.
+
+SELECT name, setting FROM pg_settings
+WHERE name IN ('max_connections', 'password_encryption', 'ssl', 'listen_addresses', 'port') ORDER BY name;
+
+Output:
+name | setting
+listen_addresses | *
+max_connections | 100
+password_encryption | scram-sha-256
+port | 5432
+ssl | off
+
+The server listens on all interfaces and has a maximum of 100 connections. Actual network access depends on authentication rules and firewall settings. Newly set passwords use SCRAM-SHA-256 by default. This setting alone does not establish the format of every existing password. SSL is disabled, so PostgreSQL connections cannot use TLS.
+
+SELECT line_number, type, database, user_name, address, netmask, auth_method, error
+FROM pg_hba_file_rules ORDER BY line_number;
+
+Output: 6 rules. Visible extract:
+line_number | type | database | user_name | address | netmask | auth_method | error
+85 | local | all | all | NULL | NULL | scram-sha-256 | NULL
+87 | host | all | all | 127.0.0.1 | 255.255.255.255 | scram-sha-256 | NULL
+89 | host | all | all | ::1 | truncated in screenshot | scram-sha-256 | NULL
+92 | local | replication | all | NULL | NULL | scram-sha-256 | NULL
+93 | host | replication | all | 127.0.0.1 | 255.255.255.255 | scram-sha-256 | NULL
+
+The five visible rules use SCRAM-SHA-256 and show no parsing errors. The visible TCP/IP rules restrict access to loopback addresses. The sixth rule was not visible in the screenshot. PostgreSQL uses the first matching authentication rule. SCRAM-SHA-256 is preferable to MD5 password authentication, but it does not encrypt the entire connection.
+
+5. Security assessment
+
+Existing precautions include password authentication using SCRAM-SHA-256 in the visible rules, predefined roles, table-level access control, local address restrictions in the visible rules and a server connection limit of 100.
+
+Identified risks and improvements:
+
+1. Only postgres can log in. Using a superuser for routine operations gives unnecessary privileges. Create separate login and group roles and grant only necessary permissions.
+
+2. RLS is disabled on all 15 public tables. Unrestricted SELECT on rental or payment would expose other customers' records. Enable RLS and create customer-specific policies.
+
+3. PUBLIC has CREATE on the public schema. Restrict CREATE to authorized roles and review default database privileges.
+
+4. SSL is disabled and listen_addresses is set to *. Restrict listening interfaces to those required and enable TLS with appropriate hostssl rules for remote connections.
+
+5. There are no database-specific or role-specific connection limits. Configure suitable limits for application accounts to reduce the risk of exhausting server connections.
+
+Conclusion:
+
+The observed configuration may be acceptable for a local learning environment, but it is not sufficient for a multi-user production database. Role-based access control, least privilege, customer-specific RLS and encrypted remote connections would improve security.
+
+The audit was read-only. The suggested changes are recommendations, not changes executed during Task 1. The separate core schema and the unseen portions of the privilege and authentication outputs were not assessed.
