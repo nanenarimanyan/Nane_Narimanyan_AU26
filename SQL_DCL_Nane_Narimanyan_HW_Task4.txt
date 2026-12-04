@@ -1,0 +1,110 @@
+TASK 4 - Database security and authentication
+
+1.  How can one restrict access to certain columns of a database table?
+
+PostgreSQL supports column-level SELECT, INSERT, UPDATE and REFERENCES privileges. Views can also expose only selected columns. Table-level privileges must be removed if they would otherwise allow access to restricted columns.
+
+Example from dvdrental:
+
+    REVOKE SELECT ON public.customer FROM rentaluser;
+    GRANT SELECT (customer_id, first_name, last_name)
+    ON public.customer TO rentaluser;
+
+Checking access as rentaluser:
+
+    SET ROLE rentaluser;
+    -- Allowed.
+    SELECT customer_id, first_name, last_name FROM public.customer;
+    -- Denied (SQLSTATE 42501).
+    SELECT email FROM public.customer;
+    RESET ROLE;
+
+The user can read customer IDs and names but not email addresses, provided no other effective grant allows broader access.
+
+Real scenario: A rental store employee needs to identify customers but does not need their personal contact information. Column-level privileges protect this information.
+
+2.  What is the difference between user identification and user authentication?
+
+Identification means declaring who the user is. Authentication means verifying that identity. In PostgreSQL, the username identifies the user, while a password, certificate or another authentication method verifies the identity. Authorization determines which operations the authenticated user can perform.
+
+Example from dvdrental (role created in Task 2):
+
+    CREATE ROLE rentaluser LOGIN PASSWORD 'rentalpassword';
+    GRANT CONNECT ON DATABASE dvdrental TO rentaluser;
+
+When connecting, rentaluser is the username and rentalpassword is the password specified in the assignment. This password is for training only.
+
+After connecting as rentaluser:
+
+    SELECT session_user, current_user;
+
+Expected result: rentaluser in both columns. SET ROLE alone does not test password authentication.
+
+Real scenario: A rental store employee enters a username and password. PostgreSQL verifies the credentials and then checks the privileges assigned to the employee’s role.
+
+3.  What are the recommended authentication protocols for PostgreSQL?
+
+-   SCRAM-SHA-256: Recommended for password-based authentication.
+-   Certificate authentication: Uses trusted client certificates over TLS.
+-   GSSAPI/Kerberos: Suitable for centralized enterprise authentication.
+-   SSPI: Suitable for centralized authentication in Windows environments.
+-   Peer authentication: Suitable for trusted local connections on supported operating systems.
+
+MD5 is an older method and should be replaced with SCRAM-SHA-256 where possible. Trust authentication should generally be avoided because it does not verify the client’s claimed database identity.
+
+Example from dvdrental:
+
+    SHOW password_encryption;
+
+    SELECT line_number, type, database, user_name,
+           address, auth_method
+    FROM pg_hba_file_rules
+    ORDER BY line_number;
+
+During Task 1, I observed that password_encryption was scram-sha-256 and the visible authentication rules used SCRAM-SHA-256. SSL was disabled.
+
+Example pg_hba.conf rule:
+
+    hostssl dvdrental rentaluser 127.0.0.1/32 scram-sha-256
+
+This rule requires TLS and SCRAM-SHA-256 authentication for rentaluser connecting from the specified local IPv4 address. SSL must be enabled, and the rule must precede any broader matching rule. The client should verify the server certificate.
+
+Real scenario: A rental company allows employees to connect to its database. SCRAM-SHA-256 verifies their passwords, while TLS protects the transmitted data.
+
+4.  What is proxy authentication in PostgreSQL and what is it for? Why does it make role-based access control easier to implement?
+
+Proxy authentication is an approach where an intermediate application or service authenticates users and connects to the database on their behalf. PostgreSQL 14 does not have a separate native authentication method called proxy authentication. Similar functionality can be implemented using an application or connection proxy, role memberships and SET ROLE.
+
+Example from dvdrental:
+
+    CREATE ROLE rental_proxy LOGIN NOINHERIT;
+    GRANT CONNECT ON DATABASE dvdrental TO rental_proxy;
+    GRANT rental TO rental_proxy;
+    GRANT client_mary_smith TO rental_proxy;
+
+The proxy account must be configured with an appropriate authentication method before connecting.
+
+After connecting as rental_proxy:
+
+    SET ROLE rental;
+    SELECT session_user, current_user;
+    RESET ROLE;
+
+Expected result: session_user = rental_proxy, current_user = rental.
+
+For an authenticated customer mapped to Mary Smith:
+
+    SET ROLE client_mary_smith;
+    SELECT * FROM public.rental;
+    SELECT * FROM public.payment;
+    RESET ROLE;
+
+The RLS policies created in Task 3 restrict these queries to customer_id = 1. In my Task 3 tests, this customer had access to 32 rental records and 30 payment records, while other customers’ records returned zero rows.
+
+The session_user identifies the original database login, while current_user identifies the active role used for permission checks. Permissions can be managed through group roles rather than assigned individually to every application user.
+
+Real scenario: An online DVD rental application authenticates customers through its own login system. A controlled service account connects to PostgreSQL and switches to the authorized customer role. The application must validate the identity-to-role mapping, prevent arbitrary role switching and reset the active role before returning a connection to the pool. The proxy is trusted and must be protected because it can assume the roles granted to it.
+
+This approach simplifies centralized permission management and supports connection pooling and least privilege.
+
+Note: The SQL and configuration examples in this task are illustrative. They are not intended to be executed as part of Tasks 2-3 because they would change the existing homework configuration. Expected outputs are distinguished from observed Task 1 and Task 3 results.
